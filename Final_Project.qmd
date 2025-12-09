@@ -1,0 +1,309 @@
+---
+title: "UDA Final Project Code"
+format: html
+---
+
+
+```{python}
+from bs4 import BeautifulSoup
+import numpy as np
+import pandas as pd
+import re
+import requests
+
+# Forum URL
+link = 'https://www.covers.com/forum/nhl-betting-23'
+
+# Get the page
+forum_req = requests.get(link)
+forum_soup = BeautifulSoup(forum_req.content)
+
+# Find all thread links
+threads = forum_soup.select('a.thread-subject')
+
+# Get thread titles
+thread_titles = [threads[x].text for x in range(len(threads))]
+
+# Clean up titles (remove tabs and newlines)
+thread_titles = [re.sub('\t|\n', '', thread_titles[x]) for x in range(len(threads))]
+
+# Get thread links
+thread_links = ['https://www.covers.com' + threads[x]['href'] for x in range(len(threads))]
+
+# Lists to store data
+all_topics = []
+all_dates = []
+all_times = []
+all_post_numbers = []
+all_comments = []
+
+for i in range(len(threads)):
+    
+    # Get the thread page
+    thread_req = requests.get(thread_links[i])
+    thread_soup = BeautifulSoup(thread_req.content)
+    
+    # Find all posts in this thread
+    posts = thread_soup.select('div.covers-CoversForum-body')
+    
+    # Extract text from each post
+    for post in posts:
+        post_text = post.text.strip()
+        
+        # Extract date using regex: "Posted: Dec. 3, 2025 - 6:40 PM ET"
+        date_pattern = r'Posted:\s*([A-Za-z]+\.\s+\d+,\s+\d{4})\s*-\s*([\d:]+\s+[AP]M\s+ET)'
+        date_match = re.search(date_pattern, post_text)
+        
+        if date_match:
+            date = date_match.group(1).strip()  # "Dec. 3, 2025"
+            time = date_match.group(2).strip()  # "6:40 PM ET"
+        else:
+            date = "Unknown"
+            time = "Unknown"
+        
+        # Extract post number: "#1", "#2", etc.
+        post_num_pattern = r'#(\d+)'
+        post_num_match = re.search(post_num_pattern, post_text)
+        post_number = post_num_match.group(1) if post_num_match else "Unknown"
+        
+        # Extract the actual comment (remove all the metadata)
+        # Remove everything before and including the post number
+        comment = re.sub(r'Posted:.*?#\d+\s*', '', post_text, flags=re.DOTALL)
+        # Remove "Reply0", "To remove first post...", etc. at the end
+        comment = re.sub(r'Reply\d+.*$', '', comment, flags=re.DOTALL)
+        comment = re.sub(r'To remove first post.*$', '', comment, flags=re.DOTALL)
+        comment = comment.strip()
+        
+        # Store data
+        all_topics.append(thread_titles[i])
+        all_dates.append(date)
+        all_times.append(time)
+        all_post_numbers.append(post_number)
+        all_comments.append(comment)
+
+# Create dataframe with separate columns
+df = pd.DataFrame({
+    'topic': all_topics,
+    'date': all_dates,
+    'time': all_times,
+    'post_number': all_post_numbers,
+    'comment': all_comments
+})
+
+df
+```
+
+
+```{python}
+df.to_csv('nhl_forum_data.csv', index=False)
+
+df.head()
+```
+
+```{python}
+import nltk
+
+# Download required NLTK data
+nltk.download('stopwords')
+nltk.download('punkt')
+nltk.download('wordnet')
+nltk.download('omw-1.4')
+nltk.download('punkt_tab')
+```
+
+```{python}
+from nltk.corpus import stopwords
+from nltk.tokenize import word_tokenize
+from nltk.stem import WordNetLemmatizer
+
+# Load your saved data
+df = pd.read_csv('nhl_forum_data.csv')
+
+# Function to clean text
+def clean_text(text):
+    # FIRST: Remove "quote originally posted by..." 
+    text = re.sub(r'Quote Originally Posted by.*?View Post', '', text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r'Quote:.*?View Post', '', text, flags=re.DOTALL | re.IGNORECASE)
+    
+    # Convert to lowercase
+    text = text.lower()
+    
+    # Remove URLs
+    text = re.sub(r'http\S+|www\S+', '', text)
+    
+    # Remove numbers
+    text = re.sub(r'\d+', '', text)
+    
+    # Remove punctuation
+    text = re.sub(r'[^\w\s]', '', text)
+    
+    # Remove extra whitespace
+    text = re.sub(r'\s+', ' ', text).strip()
+    
+    return text
+
+# Apply cleaning to all comments
+df['cleaned_comment'] = df['comment'].apply(clean_text)
+
+# Tokenization (split text into words)
+df['tokens'] = df['cleaned_comment'].apply(word_tokenize)
+
+# Remove stopwords (common words like "the", "is", "and")
+stop_words = set(stopwords.words('english'))
+
+stop_words.add('reply')
+
+def remove_stopwords(tokens):
+    return [word for word in tokens if word not in stop_words and len(word) > 2]
+
+df['tokens_no_stop'] = df['tokens'].apply(remove_stopwords)
+
+# Lemmatization (convert words to base form: "betting" -> "bet")
+lemmatizer = WordNetLemmatizer()
+
+def lemmatize_tokens(tokens):
+    return [lemmatizer.lemmatize(word) for word in tokens]
+
+df['tokens_lemma'] = df['tokens_no_stop'].apply(lemmatize_tokens)
+
+# Join tokens back into text for topic modeling
+df['processed_text'] = df['tokens_lemma'].apply(lambda x: ' '.join(x))
+
+# EXTRA: Remove "quote originally posted" if it still appears as individual words
+df['processed_text'] = df['processed_text'].str.replace('quote originally posted', '', regex=False)
+df['processed_text'] = df['processed_text'].str.replace('quote', '', regex=False)
+
+# Clean up extra spaces again
+df['processed_text'] = df['processed_text'].str.strip()
+df['processed_text'] = df['processed_text'].str.replace(r'\s+', ' ', regex=True)
+
+# Save preprocessed data
+df.to_csv('nhl_forum_data_preprocessed.csv', index=False)
+
+df.head()
+```
+
+
+```{python}
+from sklearn.feature_extraction.text import CountVectorizer
+from sklearn.decomposition import LatentDirichletAllocation
+
+# Load preprocessed data
+df = pd.read_csv('nhl_forum_data_preprocessed.csv')
+
+# Remove empty posts (after cleaning, some might be empty)
+df = df[df['processed_text'].str.len() > 0]
+
+# Step 1: Convert text to document-term matrix
+vectorizer = CountVectorizer(max_features=1000, min_df=2, max_df=0.8)
+doc_term_matrix = vectorizer.fit_transform(df['processed_text'])
+
+print(f"\nDocument-term matrix shape: {doc_term_matrix.shape}")
+print(f"(rows = documents, columns = unique words)")
+
+# Step 2: Build LDA model
+n_topics = 5  # Number of topics to find
+
+lda_model = LatentDirichletAllocation(
+    n_components=n_topics,
+    random_state=42,
+    max_iter=20
+)
+
+lda_model.fit(doc_term_matrix)
+
+def display_topics(model, feature_names, n_top_words=10):
+    """Display the top words for each topic"""
+    topics = []
+    for topic_idx, topic in enumerate(model.components_):
+        top_words_idx = topic.argsort()[-n_top_words:][::-1]
+        top_words = [feature_names[i] for i in top_words_idx]
+        topics.append(top_words)
+        print(f"\nTopic {topic_idx + 1}:")
+        print(", ".join(top_words))
+    return topics
+
+print("\n" + "="*60)
+print("="*60)
+
+feature_names = vectorizer.get_feature_names_out()
+topics = display_topics(lda_model, feature_names, n_top_words=10)
+```
+
+
+```{python}
+import matplotlib.pyplot as plt
+
+# Get topic distribution for each document
+doc_topic_dist = lda_model.transform(doc_term_matrix)
+
+# Count dominant topic for each post
+dominant_topics = doc_topic_dist.argmax(axis=1)
+
+# Create a bar chart
+topic_counts = pd.Series(dominant_topics).value_counts().sort_index()
+
+plt.figure(figsize=(10, 6))
+plt.bar(range(1, n_topics + 1), topic_counts.values, color='steelblue')
+plt.xlabel('Topic Number', fontsize=12)
+plt.ylabel('Number of Posts', fontsize=12)
+plt.title('Distribution of Topics in NHL Betting Forum', fontsize=14, fontweight='bold')
+plt.xticks(range(1, n_topics + 1))
+plt.grid(axis='y', alpha=0.3)
+
+# Add value labels on bars
+for i, v in enumerate(topic_counts.values):
+    plt.text(i + 1, v + 5, str(v), ha='center', fontweight='bold')
+
+plt.tight_layout()
+plt.savefig('topic_distribution.png', dpi=300, bbox_inches='tight')
+plt.show()
+
+print("\n" + "="*60)
+print("="*60)
+for i in range(n_topics):
+    count = topic_counts.get(i, 0)
+    percentage = (count / len(df)) * 100
+    print(f"Topic {i+1}: {count} posts ({percentage:.1f}%)")
+```
+
+
+```{python}
+# Load preprocessed data
+df = pd.read_csv('nhl_forum_data_preprocessed.csv')
+
+# Count word frequencies manually
+all_words = []
+for text in df['processed_text'].dropna():
+    all_words.extend(text.split())
+
+# Count each word
+word_counts = {}
+for word in all_words:
+    if word in word_counts:
+        word_counts[word] += 1
+    else:
+        word_counts[word] = 1
+
+# Sort by frequency and get top 20
+sorted_words = sorted(word_counts.items(), key=lambda x: x[1], reverse=True)
+top_20 = sorted_words[:20]
+
+words = [word for word, count in top_20]
+counts = [count for word, count in top_20]
+
+# Create horizontal bar chart
+plt.figure(figsize=(10, 8))
+plt.barh(words, counts, color='coral')
+plt.xlabel('Frequency', fontsize=12)
+plt.ylabel('Words', fontsize=12)
+plt.title('Top 20 Most Frequent Words in NHL Betting Discussions', fontsize=14, fontweight='bold')
+plt.gca().invert_yaxis()  # Highest at top
+plt.grid(axis='x', alpha=0.3)
+plt.tight_layout()
+plt.savefig('top_words.png', dpi=300, bbox_inches='tight')
+plt.show()
+```
+
+
+
